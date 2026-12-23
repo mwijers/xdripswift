@@ -1,0 +1,155 @@
+name: Retry latest xDrip build
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: retry-latest-xdrip-build
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check and retry latest Build job
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking latest build_xdrip.yml run..."
+
+          RUN=$(gh api \
+            "repos/$GH_REPO/actions/workflows/build_xdrip.yml/runs?per_page=1" \
+            --jq '.workflow_runs[0]')
+
+          if [[ "$RUN" == "null" ]]; then
+            echo "No workflow run found."
+            exit 0
+          fi
+
+          RUN_ID=$(echo "$RUN" | jq -r '.id')
+          RUN_STATUS=$(echo "$RUN" | jq -r '.status')
+          RUN_ATTEMPT=$(echo "$RUN" | jq -r '.run_attempt')
+          CREATED_AT=$(echo "$RUN" | jq -r '.created_at')
+
+          echo "Run ID: $RUN_ID"
+          echo "Status: $RUN_STATUS"
+          echo "Attempt: $RUN_ATTEMPT"
+
+          if (( RUN_ATTEMPT >= 10 )); then
+            echo "Maximum attempts reached."
+            exit 0
+          fi
+
+          JOBS=$(gh api \
+            "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest")
+
+          BUILD=$(echo "$JOBS" | jq -c '
+            [.jobs[] | select(.name == "Build")][0] // empty
+          ')
+
+          if [[ -z "$BUILD" ]]; then
+            echo "Build job not found."
+            exit 0
+          fi
+
+          JOB_ID=$(echo "$BUILD" | jq -r '.id')
+          JOB_STATUS=$(echo "$BUILD" | jq -r '.status')
+          JOB_CONCLUSION=$(echo "$BUILD" | jq -r '.conclusion')
+          STARTED_AT=$(echo "$BUILD" | jq -r '.started_at // empty')
+
+          echo "Build job: $JOB_ID"
+          echo "Build status: $JOB_STATUS"
+          echo "Build conclusion: $JOB_CONCLUSION"
+          echo "Build started: ${STARTED_AT:-never}"
+
+          # Check that all prerequisite jobs have completed.
+          PENDING=$(echo "$JOBS" | jq '
+            [.jobs[]
+             | select(.name != "Build")
+             | select(.status != "completed")]
+            | length
+          ')
+
+          if (( PENDING > 0 )); then
+            echo "Prerequisite jobs are still running."
+            exit 0
+          fi
+
+          # Calculate workflow age.
+          CREATED=$(date -d "$CREATED_AT" +%s)
+          NOW=$(date +%s)
+          AGE=$((NOW - CREATED))
+
+          RETRY=false
+
+          # Case 1: Build is stuck waiting for a hosted runner.
+          if [[ "$JOB_STATUS" == "queued" ]] && (( AGE >= 900 )); then
+            echo "Build has been queued for over 15 minutes."
+            echo "Cancelling stale workflow run..."
+
+            gh api --method POST \
+              "repos/$GH_REPO/actions/runs/$RUN_ID/cancel"
+
+            # Wait for GitHub to finish cancelling the queued job.
+            for i in {1..30}; do
+              sleep 5
+
+              JOBS=$(gh api \
+                "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest")
+
+              BUILD=$(echo "$JOBS" | jq -c '
+                [.jobs[] | select(.name == "Build")][0] // empty
+              ')
+
+              JOB_STATUS=$(echo "$BUILD" | jq -r '.status')
+
+              if [[ "$JOB_STATUS" == "completed" ]]; then
+                JOB_ID=$(echo "$BUILD" | jq -r '.id')
+                JOB_CONCLUSION=$(echo "$BUILD" | jq -r '.conclusion')
+                echo "Build cancellation completed: $JOB_CONCLUSION"
+                RETRY=true
+                break
+              fi
+            done
+
+          # Case 2: Build failed before executing any steps.
+          elif [[ "$JOB_STATUS" == "completed" ]] &&
+               [[ "$JOB_CONCLUSION" == "failure" ||
+                  "$JOB_CONCLUSION" == "cancelled" ]]; then
+
+            EXECUTED_STEPS=$(echo "$BUILD" | jq '
+              [.steps[]?
+               | select(.conclusion != null)]
+              | length
+            ')
+
+            if (( EXECUTED_STEPS == 0 )); then
+              echo "Build failed without executing any steps."
+              RETRY=true
+            else
+              echo "Build actually started. Not retrying."
+            fi
+          fi
+
+          if [[ "$RETRY" != "true" ]]; then
+            echo "No retry necessary."
+            exit 0
+          fi
+
+          echo "Retrying ONLY Build job: $JOB_ID"
+
+          gh api --method POST \
+            "repos/$GH_REPO/actions/jobs/$JOB_ID/rerun"
+
+          echo "Build retry requested successfully."
