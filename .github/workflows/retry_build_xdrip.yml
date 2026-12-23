@@ -28,6 +28,7 @@ jobs:
 
           echo "Checking latest xDrip build..."
 
+          # Get ONLY the latest workflow run.
           RUN=$(gh api \
             "repos/$GH_REPO/actions/workflows/build_xdrip.yml/runs?per_page=1")
 
@@ -45,19 +46,23 @@ jobs:
           echo "Status: $RUN_STATUS"
           echo "Attempt: $ATTEMPT"
 
-          if [[ "$RUN_STATUS" != "completed" ]]; then
-            echo "Latest workflow is still running or queued."
-            exit 0
-          fi
-
+          # GitHub allows a maximum of 20 attempts per workflow run.
           if (( ATTEMPT >= 20 )); then
-            echo "Maximum retry attempts reached."
+            echo "Maximum GitHub retry attempts reached."
             exit 0
           fi
 
+          # Do not interfere with an active workflow.
+          if [[ "$RUN_STATUS" != "completed" ]]; then
+            echo "Original workflow is still running or queued."
+            exit 0
+          fi
+
+          # Get jobs from the latest attempt.
           JOBS=$(gh api \
             "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest")
 
+          # Find the Build job.
           BUILD=$(echo "$JOBS" | jq -c '
             [.jobs[] | select(.name == "Build")][0] // empty
           ')
@@ -79,6 +84,7 @@ jobs:
           echo "Started: ${STARTED:-no}"
           echo "Runner: ${RUNNER:-none}"
 
+          # Only completed failed/cancelled Build jobs.
           if [[ "$STATUS" != "completed" ]]; then
             echo "Build is not completed. Skipping."
             exit 0
@@ -90,16 +96,54 @@ jobs:
             exit 0
           fi
 
-          if [[ -n "$STARTED" || -n "$RUNNER" ]]; then
-            echo "A runner was assigned or execution started."
-            echo "Not retrying a possible actual build failure."
+          # Runner provisioning failures can have started_at populated.
+          # The absence of runner_name is therefore the important signal.
+          if [[ -n "$RUNNER" ]]; then
+            echo "A runner was assigned."
+            echo "Not retrying."
             exit 0
           fi
 
-          echo "Runner provisioning failure detected."
-          echo "Rerunning ONLY the Build job..."
+          if [[ "$CONCLUSION" != "cancelled" ]]; then
+            echo "Not a cancelled runner acquisition failure."
+            echo "Skipping to avoid retrying actual build failures."
+            exit 0
+          fi
 
-          gh api --method POST \
-            "repos/$GH_REPO/actions/jobs/$JOB_ID/rerun"
+          echo "Detected cancelled Build job without an assigned runner."
+          echo "Possible hosted runner provisioning failure."
 
-          echo "Build retry requested successfully."
+          # Verify successful prerequisite jobs.
+          PENDING=$(echo "$JOBS" | jq '
+            [.jobs[]
+             | select(.name != "Build")
+             | select(.status != "completed")]
+            | length
+          ')
+
+          if (( PENDING > 0 )); then
+            echo "Prerequisite jobs are not all completed."
+            exit 0
+          fi
+
+          echo "All prerequisite jobs completed."
+          echo "Requesting rerun of Build only..."
+
+          # Retry the individual job.
+          RESPONSE=$(mktemp)
+
+          HTTP_CODE=$(gh api \
+            --include \
+            --method POST \
+            "repos/$GH_REPO/actions/jobs/$JOB_ID/rerun" \
+            > "$RESPONSE" && echo "201" || echo "ERROR")
+
+          cat "$RESPONSE"
+
+          if [[ "$HTTP_CODE" != "201" ]]; then
+            echo "Job rerun request failed."
+            exit 1
+          fi
+
+          echo "GitHub accepted the Build rerun."
+          echo "Original successful prerequisite jobs remain untouched."
