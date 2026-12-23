@@ -46,13 +46,13 @@ jobs:
           echo "Status: $RUN_STATUS"
           echo "Attempt: $ATTEMPT"
 
-          # GitHub allows a maximum of 20 attempts per workflow run.
-          if (( ATTEMPT >= 20 )); then
+          # Initial attempt plus up to 50 reruns.
+          if (( ATTEMPT >= 51 )); then
             echo "Maximum GitHub retry attempts reached."
             exit 0
           fi
 
-          # Do not interfere with an active workflow.
+          # Never interfere with an active workflow.
           if [[ "$RUN_STATUS" != "completed" ]]; then
             echo "Original workflow is still running or queued."
             exit 0
@@ -60,7 +60,9 @@ jobs:
 
           # Get jobs from the latest attempt.
           JOBS=$(gh api \
-            "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest")
+            --paginate \
+            "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[]' | jq -s '{jobs: .}')
 
           # Find the Build job.
           BUILD=$(echo "$JOBS" | jq -c '
@@ -84,28 +86,22 @@ jobs:
           echo "Started: ${STARTED:-no}"
           echo "Runner: ${RUNNER:-none}"
 
-          # Only completed failed/cancelled Build jobs.
+          # Only retry completed Build jobs.
           if [[ "$STATUS" != "completed" ]]; then
             echo "Build is not completed. Skipping."
             exit 0
           fi
 
-          if [[ "$CONCLUSION" != "cancelled" &&
-                "$CONCLUSION" != "failure" ]]; then
-            echo "Build did not fail. Skipping."
+          # Only retry cancelled jobs.
+          if [[ "$CONCLUSION" != "cancelled" ]]; then
+            echo "Build was not cancelled. Skipping."
             exit 0
           fi
 
-          # Runner provisioning failures can have started_at populated.
-          # The absence of runner_name is therefore the important signal.
+          # Provisioning failures can have started_at populated.
+          # The absence of runner_name is the important signal.
           if [[ -n "$RUNNER" ]]; then
             echo "A runner was assigned."
-            echo "Not retrying."
-            exit 0
-          fi
-
-          if [[ "$CONCLUSION" != "cancelled" ]]; then
-            echo "Not a cancelled runner acquisition failure."
             echo "Skipping to avoid retrying actual build failures."
             exit 0
           fi
@@ -113,37 +109,35 @@ jobs:
           echo "Detected cancelled Build job without an assigned runner."
           echo "Possible hosted runner provisioning failure."
 
-          # Verify successful prerequisite jobs.
-          PENDING=$(echo "$JOBS" | jq '
+          # Verify that prerequisite jobs succeeded.
+          PREREQUISITES=$(echo "$JOBS" | jq '
+            [.jobs[] | select(.name != "Build")] | length
+          ')
+
+          UNSUCCESSFUL=$(echo "$JOBS" | jq '
             [.jobs[]
              | select(.name != "Build")
-             | select(.status != "completed")]
+             | select(.conclusion != "success")]
             | length
           ')
 
-          if (( PENDING > 0 )); then
-            echo "Prerequisite jobs are not all completed."
+          if (( PREREQUISITES < 3 )); then
+            echo "Not all expected prerequisite jobs were found."
             exit 0
           fi
 
-          echo "All prerequisite jobs completed."
+          if (( UNSUCCESSFUL > 0 )); then
+            echo "Not all prerequisite jobs succeeded."
+            exit 0
+          fi
+
+          echo "All prerequisite jobs succeeded."
           echo "Requesting rerun of Build only..."
 
-          # Retry the individual job.
-          RESPONSE=$(mktemp)
-
-          HTTP_CODE=$(gh api \
-            --include \
+          # Retry the individual job, not the entire workflow.
+          gh api \
             --method POST \
-            "repos/$GH_REPO/actions/jobs/$JOB_ID/rerun" \
-            > "$RESPONSE" && echo "201" || echo "ERROR")
-
-          cat "$RESPONSE"
-
-          if [[ "$HTTP_CODE" != "201" ]]; then
-            echo "Job rerun request failed."
-            exit 1
-          fi
+            "repos/$GH_REPO/actions/jobs/$JOB_ID/rerun"
 
           echo "GitHub accepted the Build rerun."
           echo "Original successful prerequisite jobs remain untouched."
