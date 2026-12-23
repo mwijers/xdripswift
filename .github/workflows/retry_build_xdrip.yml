@@ -1,9 +1,10 @@
 name: Retry latest xDrip build
 
 on:
-  schedule:
-    - cron: '7,17,27,37,47,57 * * * *'
   workflow_dispatch:
+  
+  schedule:
+    - cron: '*/10 * * * *'
 
 permissions:
   actions: write
