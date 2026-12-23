@@ -1,0 +1,79 @@
+
+name: Retry xDrip build when runner unavailable
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: retry-xdrip-build
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Find and retry builds that never started
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking recent xDrip build runs..."
+
+          RUNS=$(gh api \
+            "repos/$GH_REPO/actions/workflows/build_xdrip.yml/runs?status=completed&per_page=20")
+
+          echo "$RUNS" | jq -c '
+            .workflow_runs[]
+            | select(
+                (.conclusion == "failure" or .conclusion == "cancelled")
+                and .run_attempt < 10
+              )
+          ' | while read -r RUN; do
+
+            RUN_ID=$(echo "$RUN" | jq -r '.id')
+            ATTEMPT=$(echo "$RUN" | jq -r '.run_attempt')
+
+            echo "Checking run $RUN_ID (attempt $ATTEMPT)..."
+
+            JOBS=$(gh api \
+              "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest")
+
+            JOB_ID=$(echo "$JOBS" | jq -r '
+              [
+                .jobs[]
+                | select(
+                    .name == "Build"
+                    and (
+                      .conclusion == "failure"
+                      or .conclusion == "cancelled"
+                    )
+                    and .started_at == null
+                  )
+              ][0].id // empty
+            ')
+
+            if [[ -z "$JOB_ID" ]]; then
+              echo "No runner-provisioning failure found. Skipping."
+              continue
+            fi
+
+            echo "Build job $JOB_ID never started."
+            echo "Retrying only this job..."
+
+            gh api \
+              --method POST \
+              "repos/$GH_REPO/actions/jobs/$JOB_ID/rerun"
+
+            echo "Successfully requested retry for job $JOB_ID"
+
+          done
