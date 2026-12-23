@@ -50,7 +50,7 @@ jobs:
             exit 0
           fi
 
-          if (( ATTEMPT >= 10 )); then
+          if (( ATTEMPT >= 20 )); then
             echo "Maximum retry attempts reached."
             exit 0
           fi
