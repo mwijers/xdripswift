@@ -1,4 +1,5 @@
-name: Retry xDrip build when runner unavailable
+
+name: Retry latest xDrip build
 
 on:
   schedule:
@@ -10,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: retry-xdrip-build
+  group: retry-latest-xdrip-build
   cancel-in-progress: false
 
 jobs:
@@ -18,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Find and retry builds that never started
+      - name: Retry latest failed Build job
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -26,53 +27,64 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Checking recent xDrip build runs..."
+          echo "Finding latest build_xdrip.yml run..."
 
-          RUNS=$(gh api \
-            "repos/$GH_REPO/actions/workflows/build_xdrip.yml/runs?status=completed&per_page=20")
+          RUN=$(gh api \
+            "repos/$GH_REPO/actions/workflows/build_xdrip.yml/runs?per_page=1" \
+            --jq '.workflow_runs[0]')
 
-          echo "$RUNS" | jq -c '
-            .workflow_runs[]
-            | select(
-                (.conclusion == "failure" or .conclusion == "cancelled")
-                and .run_attempt < 10
-              )
-          ' | while read -r RUN; do
+          if [[ "$RUN" == "null" || -z "$RUN" ]]; then
+            echo "No workflow runs found."
+            exit 0
+          fi
 
-            RUN_ID=$(echo "$RUN" | jq -r '.id')
-            ATTEMPT=$(echo "$RUN" | jq -r '.run_attempt')
+          RUN_ID=$(echo "$RUN" | jq -r '.id')
+          STATUS=$(echo "$RUN" | jq -r '.status')
+          CONCLUSION=$(echo "$RUN" | jq -r '.conclusion')
+          ATTEMPT=$(echo "$RUN" | jq -r '.run_attempt')
 
-            echo "Checking run $RUN_ID (attempt $ATTEMPT)..."
+          echo "Latest run: $RUN_ID"
+          echo "Status: $STATUS"
+          echo "Conclusion: $CONCLUSION"
+          echo "Attempt: $ATTEMPT"
 
-            JOBS=$(gh api \
-              "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest")
+          if [[ "$STATUS" != "completed" ]]; then
+            echo "Latest run is not completed. Skipping."
+            exit 0
+          fi
 
-            JOB_ID=$(echo "$JOBS" | jq -r '
-              [
-                .jobs[]
-                | select(
-                    .name == "Build"
-                    and (
-                      .conclusion == "failure"
-                      or .conclusion == "cancelled"
-                    )
-                    and .started_at == null
-                  )
-              ][0].id // empty
-            ')
+          if [[ "$CONCLUSION" != "failure" && "$CONCLUSION" != "cancelled" ]]; then
+            echo "Latest run did not fail. Nothing to retry."
+            exit 0
+          fi
 
-            if [[ -z "$JOB_ID" ]]; then
-              echo "No runner-provisioning failure found. Skipping."
-              continue
-            fi
+          if (( ATTEMPT >= 10 )); then
+            echo "Maximum of 10 attempts reached."
+            exit 0
+          fi
 
-            echo "Build job $JOB_ID never started."
-            echo "Retrying only this job..."
+          JOBS=$(gh api \
+            "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest")
 
-            gh api \
-              --method POST \
-              "repos/$GH_REPO/actions/jobs/$JOB_ID/rerun"
+          JOB_ID=$(echo "$JOBS" | jq -r '
+            [
+              .jobs[]
+              | select(
+                  .name == "Build"
+                  and (.conclusion == "failure" or .conclusion == "cancelled")
+                  and .started_at == null
+                )
+            ][0].id // empty
+          ')
 
-            echo "Successfully requested retry for job $JOB_ID"
+          if [[ -z "$JOB_ID" ]]; then
+            echo "Build did not fail before starting. Skipping."
+            exit 0
+          fi
 
-          done
+          echo "Retrying only Build job: $JOB_ID"
+
+          gh api --method POST \
+            "repos/$GH_REPO/actions/jobs/$JOB_ID/rerun"
+
+          echo "Retry requested successfully."
